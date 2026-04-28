@@ -23,6 +23,7 @@ local git     = require('gitsgraph.git')
 ---@field fetching         table<integer, boolean>  idx -> in-flight fetch
 ---@field footer_buf       integer?
 ---@field footer_win       integer?
+---@field line_map         table<integer, table>  row -> { kind, repo_idx, ... }
 local state = {
   root = nil,
   bg_buf = nil, bg_win = nil,
@@ -33,6 +34,7 @@ local state = {
   repos = {}, selected = nil,
   augroup = nil, preview_timer = nil,
   fetching = {},
+  line_map = {},
 }
 
 local HEADER_LINES = 2
@@ -138,6 +140,11 @@ local function render_left()
                   vim.fn.fnamemodify(state.root or '', ':~')),
     '',
   }
+  -- line_map mirrors the rendered lines so <CR> / cursor logic can resolve
+  -- a row back to its meaning without arithmetic. Header rows are unmapped
+  -- (nil) so <CR> on them is a clean no-op.
+  state.line_map = {}
+
   for i, entry in ipairs(state.repos) do
     local marker  = (state.selected == i) and '▶' or ' '
     local key     = (i <= 9) and tostring(i) or '·'
@@ -145,6 +152,24 @@ local function render_left()
     local fetchin = state.fetching[i] and ' ⟳' or ''
     lines[#lines + 1] = string.format('%s [%s] %s%s%s',
                                       marker, key, entry.label, tag, fetchin)
+    state.line_map[#lines] = { kind = 'repo', repo_idx = i }
+
+    -- Fan out worktrees of the selected repo only. Re-shelled every render
+    -- (cheap; `git worktree list` is local-IO only) so freshly-added
+    -- worktrees show up without an explicit rescan.
+    if state.selected == i and entry.common_dir then
+      local wts = git.list_worktrees(entry.common_dir)
+      for j, wt in ipairs(wts) do
+        local connector = (j == #wts) and '└─' or '├─'
+        local label = wt.branch or (wt.detached and '(detached)' or '?')
+        local sha7  = (wt.sha or ''):sub(1, 7)
+        local suffix = (sha7 ~= '') and (' @' .. sha7) or ''
+        lines[#lines + 1] = string.format('   %s %s%s', connector, label, suffix)
+        state.line_map[#lines] = {
+          kind = 'worktree', repo_idx = i, worktree = wt,
+        }
+      end
+    end
   end
   -- Help text is rendered in the bottom footer strip, not here.
 
@@ -341,6 +366,14 @@ function select_repo(idx)
 
   render_left()
   focus_left()
+
+  -- Park the cursor on the newly-selected repo's header row. After render,
+  -- only the selected repo expands, so prior repos contribute exactly one
+  -- row each: the row is HEADER_LINES + idx.
+  if state.left_win and vim.api.nvim_win_is_valid(state.left_win) then
+    pcall(vim.api.nvim_win_set_cursor, state.left_win,
+          { HEADER_LINES + idx, 0 })
+  end
 end
 
 -- ---------------------------------------------------------------------
@@ -434,7 +467,10 @@ local function bind_left_keys()
   map('<CR>',    function()
     if not state.left_win or not vim.api.nvim_win_is_valid(state.left_win) then return end
     local row = vim.api.nvim_win_get_cursor(state.left_win)[1]
-    select_repo(row - HEADER_LINES)
+    local hit = state.line_map[row]
+    -- Only repo rows are actionable; worktree rows are read-only listings
+    -- under the currently-selected repo (header rows are unmapped → nil).
+    if hit and hit.kind == 'repo' then select_repo(hit.repo_idx) end
   end, 'gitsgraph: select repo at cursor')
   for i = 1, math.min(9, #state.repos) do
     map(tostring(i), function() select_repo(i) end,
@@ -648,6 +684,7 @@ function M.close()
   state.selected       = nil
   state.repos          = {}
   state.fetching       = {}
+  state.line_map       = {}
   -- state.root preserved across close (snap-to-first-mount).
 end
 
