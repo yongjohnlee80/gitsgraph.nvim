@@ -270,6 +270,134 @@ local function fetch_all()
 end
 
 -- ---------------------------------------------------------------------
+-- pull helpers (exposed via p keymap)
+-- ---------------------------------------------------------------------
+
+-- Apply pull to one worktree, AFTER the parent repo has been fetched.
+-- on_done is called when the pull finishes (or after the prompt is
+-- declined / the worktree is skipped) so callers can serialize.
+---@param wt { path: string, branch: string?, sha: string? }
+---@param on_done fun()?
+local function pull_one_post_fetch(wt, on_done)
+  local function done() if on_done then on_done() end end
+  if not wt.branch then
+    vim.notify('[gitsgraph] ' .. wt.path .. ' is detached — skipping pull',
+               vim.log.levels.WARN)
+    return done()
+  end
+  local s = git.pull_status(wt)
+  if s.state == 'no_remote' then
+    vim.notify('[gitsgraph] no remote ref ' .. (s.remote_ref or '?') ..
+               ' for ' .. wt.path, vim.log.levels.WARN)
+    return done()
+  end
+  if s.state == 'uptodate' then
+    vim.notify('[gitsgraph] ' .. s.branch .. ' already at ' .. s.remote_ref,
+               vim.log.levels.INFO)
+    return done()
+  end
+  if s.state == 'ahead' and not s.dirty then
+    vim.notify('[gitsgraph] ' .. s.branch .. ' is ahead of ' .. s.remote_ref ..
+               ' — nothing to pull', vim.log.levels.INFO)
+    return done()
+  end
+  -- Clean fast-forward: silent.
+  if s.state == 'ff' and not s.dirty then
+    git.pull_apply(wt, 'ff', function(ok, err)
+      if ok then
+        vim.notify('[gitsgraph] fast-forwarded ' .. s.branch ..
+                   ' → ' .. s.remote_ref, vim.log.levels.INFO)
+        if state.selected then select_repo(state.selected) end
+      else
+        vim.notify('[gitsgraph] ff failed for ' .. s.branch .. ': ' ..
+                   (err or ''), vim.log.levels.ERROR)
+      end
+      done()
+    end)
+    return
+  end
+  -- Anything destructive (dirty, diverged, ahead+dirty): prompt.
+  local parts = {}
+  if s.state == 'diverged' then
+    parts[#parts + 1] = ('%d commit(s) will be discarded'):format(s.ahead_count or 0)
+  end
+  if s.dirty then
+    parts[#parts + 1] = ('%d file(s) have uncommitted changes'):format(s.dirty_count or 0)
+  end
+  if s.state == 'ff' and s.dirty then
+    parts[#parts + 1] = 'fast-forward possible but working tree dirty'
+  end
+  local prompt = string.format('%s vs %s — %s', s.branch, s.remote_ref,
+                               table.concat(parts, '; '))
+  vim.ui.select({ 'Force pull', 'Cancel' }, { prompt = prompt }, function(choice)
+    if choice == 'Force pull' then
+      git.pull_apply(wt, 'reset', function(ok, err)
+        if ok then
+          vim.notify('[gitsgraph] reset ' .. s.branch .. ' --hard ' ..
+                     s.remote_ref, vim.log.levels.INFO)
+          if state.selected then select_repo(state.selected) end
+        else
+          vim.notify('[gitsgraph] force pull failed for ' .. s.branch ..
+                     ': ' .. (err or ''), vim.log.levels.ERROR)
+        end
+        done()
+      end)
+    else
+      done()
+    end
+  end)
+end
+
+-- Fetch + pull a single worktree.
+local function pull_one(repo, wt)
+  git.fetch(repo, function(ok)
+    if ok then pull_one_post_fetch(wt) end
+  end)
+end
+
+-- Fetch + pull every worktree of a repo, sequentially so prompts don't
+-- pile up on top of each other.
+local function pull_repo_at(repo_idx)
+  local repo = state.repos[repo_idx]
+  if not repo then return end
+  local wts = git.list_worktrees(repo.common_dir)
+  if #wts == 0 then
+    vim.notify('[gitsgraph] no worktrees to pull for ' .. repo.label,
+               vim.log.levels.WARN)
+    return
+  end
+  git.fetch(repo, function(fetched)
+    if not fetched then return end
+    local i = 0
+    local function next_one()
+      i = i + 1
+      if i > #wts then return end
+      pull_one_post_fetch(wts[i], next_one)
+    end
+    next_one()
+  end)
+end
+
+-- Dispatch `p` based on cursor row (left pane) or fall back to the
+-- selected repo's worktrees (right / preview panes, no row context).
+local function pull_at_cursor()
+  local cur = vim.api.nvim_get_current_win()
+  if cur == state.left_win then
+    local row = vim.api.nvim_win_get_cursor(state.left_win)[1]
+    local hit = state.line_map[row]
+    if not hit then return end
+    if hit.kind == 'repo' then
+      pull_repo_at(hit.repo_idx)
+    elseif hit.kind == 'worktree' then
+      local repo = state.repos[hit.repo_idx]
+      if repo then pull_one(repo, hit.worktree) end
+    end
+  else
+    if state.selected then pull_repo_at(state.selected) end
+  end
+end
+
+-- ---------------------------------------------------------------------
 -- bind keys on the gitgraph buffer (after each draw)
 -- ---------------------------------------------------------------------
 
@@ -286,6 +414,7 @@ local function bind_right_pane_keys()
   map('<S-Tab>', function() cycle('backward') end, 'gitsgraph: cycle pane back')
   map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
   map('F',       fetch_all,                        'gitsgraph: fetch all repos')
+  map('p',       pull_at_cursor,                   'gitsgraph: pull worktree(s)')
   map('q',       function() M.close() end,         'gitsgraph: close')
 end
 
@@ -301,6 +430,7 @@ local function bind_preview_keys()
   map('<S-Tab>', function() cycle('backward') end, 'gitsgraph: cycle pane back')
   map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
   map('F',       fetch_all,                        'gitsgraph: fetch all repos')
+  map('p',       pull_at_cursor,                   'gitsgraph: pull worktree(s)')
   map('q',       function() M.close() end,         'gitsgraph: close')
 end
 
@@ -446,7 +576,7 @@ end
 -- footer keybinding strip
 -- ---------------------------------------------------------------------
 
-local FOOTER_HELP = ' <Tab> cycle • <CR> diff • 1-9 repo • f fetch • F all • r rescan • q close'
+local FOOTER_HELP = ' <Tab> cycle • <CR> diff • 1-9 repo • f fetch • F fetch all • p pull • r rescan • q close'
 
 local function open_float(buf, opts)
   return vim.api.nvim_open_win(buf, false, opts)
@@ -464,6 +594,7 @@ local function bind_left_keys()
   map('<S-Tab>', function() cycle('backward') end, 'gitsgraph: cycle pane back')
   map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
   map('F',       fetch_all,                        'gitsgraph: fetch all repos')
+  map('p',       pull_at_cursor,                   'gitsgraph: pull worktree(s)')
   map('<CR>',    function()
     if not state.left_win or not vim.api.nvim_win_is_valid(state.left_win) then return end
     local row = vim.api.nvim_win_get_cursor(state.left_win)[1]

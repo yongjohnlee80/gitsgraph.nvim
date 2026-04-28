@@ -105,6 +105,93 @@ function M.list_worktrees(git_dir)
   return out
 end
 
+-- Inspect a worktree's pull state relative to origin/<branch>. Sync —
+-- all calls are local rev-parse / merge-base / status reads.
+---@param wt { path: string, branch: string?, sha: string? }
+---@return { state: string, branch: string?, remote_ref: string?, dirty: boolean?, ahead_count: integer?, dirty_count: integer?, local_sha: string?, remote_sha: string? }
+--   state ∈ "detached" | "no_remote" | "uptodate" | "ff" | "ahead" | "diverged"
+function M.pull_status(wt)
+  if not wt.branch then return { state = 'detached' } end
+  local remote_ref = 'origin/' .. wt.branch
+  local function git_at(args)
+    local cmd = { 'git', '-C', wt.path }
+    for _, a in ipairs(args) do cmd[#cmd + 1] = a end
+    return vim.system(cmd, { text = true }):wait()
+  end
+
+  local rcheck = git_at({ 'rev-parse', '--verify', '--quiet', remote_ref })
+  if rcheck.code ~= 0 then
+    return { state = 'no_remote', branch = wt.branch, remote_ref = remote_ref }
+  end
+  local remote_sha = vim.trim(rcheck.stdout or '')
+  local local_sha = vim.trim(git_at({ 'rev-parse', 'HEAD' }).stdout or '')
+
+  -- `--untracked-files=no` so the wt-link `.claude` symlink (and other
+  -- untracked content) doesn't trip the prompt. `git reset --hard` only
+  -- rewrites tracked files; untracked content survives. Use the same
+  -- semantic for the ff path — `git merge --ff-only` also doesn't touch
+  -- untracked files.
+  local porcelain = vim.trim(
+    git_at({ 'status', '--porcelain', '--untracked-files=no' }).stdout or ''
+  )
+  local dirty_count = 0
+  if porcelain ~= '' then
+    for _ in porcelain:gmatch('[^\r\n]+') do dirty_count = dirty_count + 1 end
+  end
+  local dirty = dirty_count > 0
+
+  local state, ahead_count
+  if local_sha == remote_sha then
+    state = 'uptodate'
+  else
+    local local_anc  = git_at({ 'merge-base', '--is-ancestor', 'HEAD', remote_ref })
+    local remote_anc = git_at({ 'merge-base', '--is-ancestor', remote_ref, 'HEAD' })
+    if local_anc.code == 0 then
+      state = 'ff'
+    elseif remote_anc.code == 0 then
+      state = 'ahead'
+    else
+      state = 'diverged'
+      -- Count commits that would be discarded by `reset --hard <remote_ref>`:
+      -- commits reachable from HEAD but not from the remote.
+      local rev = git_at({ 'rev-list', '--count', remote_ref .. '..HEAD' })
+      ahead_count = tonumber(vim.trim(rev.stdout or '')) or 0
+    end
+  end
+
+  return {
+    state        = state,
+    branch       = wt.branch,
+    remote_ref   = remote_ref,
+    dirty        = dirty,
+    dirty_count  = dirty_count,
+    ahead_count  = ahead_count,
+    local_sha    = local_sha,
+    remote_sha   = remote_sha,
+  }
+end
+
+-- Apply a pull to one worktree. Async (calls on_done with ok+stderr).
+---@param wt { path: string, branch: string }
+---@param mode string  -- "ff" | "reset"
+---@param on_done fun(ok: boolean, err: string?)
+function M.pull_apply(wt, mode, on_done)
+  local remote_ref = 'origin/' .. wt.branch
+  local cmd
+  if mode == 'ff' then
+    cmd = { 'git', '-C', wt.path, 'merge', '--ff-only', remote_ref }
+  elseif mode == 'reset' then
+    cmd = { 'git', '-C', wt.path, 'reset', '--hard', remote_ref }
+  else
+    on_done(false, 'unknown mode: ' .. mode)
+    return
+  end
+  vim.system(cmd, { text = true }, vim.schedule_wrap(function(result)
+    local ok = result.code == 0
+    on_done(ok, ok and nil or vim.trim(result.stderr or ''))
+  end))
+end
+
 ---@param repos {common_dir: string, label: string}[]
 ---@param on_progress fun(idx: integer, ok: boolean)?
 ---@param on_done fun()?
