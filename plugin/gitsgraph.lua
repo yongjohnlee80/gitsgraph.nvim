@@ -16,3 +16,11 @@ end, { desc = 'gitsgraph: toggle the dashboard' })
 vim.api.nvim_create_user_command('GitsGraphRefresh', function()
   require('gitsgraph').refresh()
 end, { desc = 'gitsgraph: rescan repos and reopen' })
+
+vim.api.nvim_create_user_command('GitsGraphSetRoot', function(opts)
+  require('gitsgraph').set_root(opts.args ~= '' and opts.args or nil)
+end, {
+  nargs = '?',
+  complete = 'dir',
+  desc = 'gitsgraph: relocate the discovery root (defaults to cwd)',
+})

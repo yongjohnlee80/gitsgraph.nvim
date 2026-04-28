@@ -1,17 +1,14 @@
 -- gitsgraph.nvim — multi-repo git-graph dashboard wrapping isakbm/gitgraph.nvim.
 --
--- Layout:
---   ┌────────────────┬──────────────────────────────────────────────┐
---   │ Repos (1–9)    │ gitgraph.nvim buffer                         │
---   │ ▶ [1] foo      │   *  hash  subject       author    date      │
---   │   [2] bar      │   │* ...                                     │
---   │   [3] baz      │                                              │
---   └────────────────┴──────────────────────────────────────────────┘
+-- Renders inside a single floating panel with two inner panes: a numbered
+-- repo picker on the left and the gitgraph buffer on the right. Discovery
+-- is bare-aware — for projects using a bare repo + linked worktrees the
+-- whole project collapses to a single entry and queries hit the bare via
+-- `--git-dir=<common>` for unified history.
 --
--- Per-repo isolation: before each draw we re-call gitgraph.setup() with
--- `git_cmd = "git -C <repo>"` and hooks that close over the repo path.
--- gitgraph.nvim keeps a singleton config + buffer, so this swaps the
--- whole render context cleanly without leaking state across repos.
+-- Root capture matches remote-sync.nvim: cwd at first :GitsGraph call is
+-- saved and reused for the rest of the session. :GitsGraphSetRoot or
+-- require('gitsgraph').set_root(path) relocates explicitly.
 
 local M = {}
 
@@ -31,8 +28,9 @@ function M.open()
   ui.open()
 end
 
-function M.close()   ui.close()   end
-function M.toggle()  ui.toggle()  end
-function M.refresh() ui.refresh() end
+function M.close()             ui.close()        end
+function M.toggle()            ui.toggle()       end
+function M.refresh()           ui.refresh()      end
+function M.set_root(path)      ui.set_root(path) end
 
 return M

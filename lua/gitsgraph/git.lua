@@ -1,0 +1,55 @@
+-- gitsgraph.nvim — async git operations.
+--
+-- Currently just fetch / fetch-all. Uses vim.system (nvim 0.10+),
+-- bound by a per-invocation timeout so a hanging remote can't lock
+-- the panel. Notifications are scheduled onto the main loop so they
+-- don't fire from inside libuv callbacks.
+
+local M = {}
+
+local FETCH_TIMEOUT_MS = 30 * 1000
+
+---@param repo {common_dir: string, label: string}
+---@param on_done fun(ok: boolean, stderr: string?)?
+function M.fetch(repo, on_done)
+  vim.notify('[gitsgraph] fetching ' .. repo.label .. '…', vim.log.levels.INFO)
+  vim.system(
+    { 'git', '--git-dir=' .. repo.common_dir, 'fetch', '--all', '--prune' },
+    { text = true, timeout = FETCH_TIMEOUT_MS },
+    vim.schedule_wrap(function(result)
+      local ok = result.code == 0
+      if ok then
+        vim.notify('[gitsgraph] fetched ' .. repo.label, vim.log.levels.INFO)
+      else
+        vim.notify(string.format('[gitsgraph] fetch failed (%s): %s',
+                   repo.label, (result.stderr or ''):gsub('\n+$', '')),
+                   vim.log.levels.ERROR)
+      end
+      if on_done then on_done(ok, result.stderr) end
+    end)
+  )
+end
+
+---@param repos {common_dir: string, label: string}[]
+---@param on_progress fun(idx: integer, ok: boolean)?
+---@param on_done fun()?
+function M.fetch_all(repos, on_progress, on_done)
+  if #repos == 0 then if on_done then on_done() end return end
+  local i = 0
+  local function next_one()
+    i = i + 1
+    if i > #repos then
+      vim.notify('[gitsgraph] fetch all done (' .. #repos .. ' repos)',
+                 vim.log.levels.INFO)
+      if on_done then on_done() end
+      return
+    end
+    M.fetch(repos[i], function(ok)
+      if on_progress then on_progress(i, ok) end
+      next_one()
+    end)
+  end
+  next_one()
+end
+
+return M

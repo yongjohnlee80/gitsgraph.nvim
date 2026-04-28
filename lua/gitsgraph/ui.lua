@@ -1,111 +1,422 @@
 local M = {}
 
-local config = require('gitsgraph.config')
-local repos  = require('gitsgraph.repos')
+local config  = require('gitsgraph.config')
+local repos   = require('gitsgraph.repos')
+local diff    = require('gitsgraph.diff')
+local preview = require('gitsgraph.preview')
+local git     = require('gitsgraph.git')
 
 ---@class State
----@field tab        integer?  tabpage handle for the gitsgraph layout
----@field left_buf   integer?
----@field left_win   integer?
----@field right_win  integer?
----@field repos      table[]   { path, label }
----@field selected   integer?  index into repos
+---@field root             string?
+---@field bg_buf           integer?
+---@field bg_win           integer?
+---@field left_buf         integer?
+---@field left_win         integer?
+---@field right_win        integer?
+---@field right_buf_seed   integer?
+---@field preview_buf      integer?
+---@field preview_win      integer?
+---@field repos            table[]
+---@field selected         integer?
+---@field augroup          integer?
+---@field preview_timer    any?
+---@field fetching         table<integer, boolean>  idx -> in-flight fetch
+---@field footer_buf       integer?
+---@field footer_win       integer?
 local state = {
-  tab = nil, left_buf = nil, left_win = nil, right_win = nil,
+  root = nil,
+  bg_buf = nil, bg_win = nil,
+  left_buf = nil, left_win = nil,
+  right_win = nil, right_buf_seed = nil,
+  preview_buf = nil, preview_win = nil,
+  footer_buf = nil, footer_win = nil,
   repos = {}, selected = nil,
+  augroup = nil, preview_timer = nil,
+  fetching = {},
 }
 
 local HEADER_LINES = 2
 
-local function diffview_loaded()
-  return pcall(require, 'diffview')
+-- ---------------------------------------------------------------------
+-- default Enter hooks: route to the float-based diff viewer.
+-- ---------------------------------------------------------------------
+
+local function default_on_commit(commit, repo)
+  diff.show_commit(repo, commit)
 end
 
-local function default_on_commit(commit, repo_path)
-  if diffview_loaded() then
-    vim.cmd('tabnew')
-    vim.cmd('tcd ' .. vim.fn.fnameescape(repo_path))
-    vim.cmd('DiffviewOpen ' .. commit.hash .. '^!')
-  else
-    vim.notify(string.format('[gitsgraph] %s @ %s', commit.hash, repo_path),
-               vim.log.levels.INFO)
-  end
+local function default_on_range(from, to, repo)
+  diff.show_range(repo, from, to)
 end
 
-local function default_on_range(from, to, repo_path)
-  if diffview_loaded() then
-    vim.cmd('tabnew')
-    vim.cmd('tcd ' .. vim.fn.fnameescape(repo_path))
-    vim.cmd('DiffviewOpen ' .. from.hash .. '~1..' .. to.hash)
-  else
-    vim.notify(string.format('[gitsgraph] %s..%s @ %s',
-               from.hash, to.hash, repo_path), vim.log.levels.INFO)
-  end
-end
+-- ---------------------------------------------------------------------
+-- per-repo gitgraph configuration
+--
+-- IMPORTANT: gitgraph.nvim's git.lua does
+--   `local config = require('gitgraph').config`
+-- at MODULE LOAD time, capturing a reference to the initial defaults
+-- table. Subsequent gitgraph.setup({git_cmd = ...}) reassigns M.config
+-- to a NEW table, so git.lua's captured local still points at the
+-- defaults — our git_cmd override is silently ignored.
+--
+-- Workaround: don't pass git_cmd here. In select_repo() we chdir() to
+-- the active worktree before draw and restore after, so bare `git` runs
+-- against the right repo.
+-- ---------------------------------------------------------------------
 
-local function configure_gitgraph_for(repo_path)
+local function configure_gitgraph_for(repo)
   local cfg = config.values
   local user_commit = cfg.on_select_commit
   local user_range  = cfg.on_select_range_commit
 
   require('gitgraph').setup({
-    git_cmd = 'git -C ' .. vim.fn.shellescape(repo_path),
     format = {
       timestamp = cfg.date_format,
       fields    = cfg.format_fields,
     },
     hooks = {
       on_select_commit = function(commit)
-        if user_commit then user_commit(commit, repo_path)
-        else default_on_commit(commit, repo_path) end
+        if user_commit then user_commit(commit, repo)
+        else default_on_commit(commit, repo) end
       end,
       on_select_range_commit = function(from, to)
-        if user_range then user_range(from, to, repo_path)
-        else default_on_range(from, to, repo_path) end
+        if user_range then user_range(from, to, repo)
+        else default_on_range(from, to, repo) end
       end,
     },
   })
 end
 
+-- ---------------------------------------------------------------------
+-- pane focus + cycling
+-- ---------------------------------------------------------------------
+
+local function pane_order()
+  local order = {}
+  if state.left_win    then order[#order + 1] = state.left_win end
+  if state.right_win   then order[#order + 1] = state.right_win end
+  if state.preview_win then order[#order + 1] = state.preview_win end
+  return order
+end
+
+local function focus_left()
+  if state.left_win and vim.api.nvim_win_is_valid(state.left_win) then
+    vim.api.nvim_set_current_win(state.left_win)
+  end
+end
+
+local function cycle(direction)
+  local order = pane_order()
+  if #order < 2 then return end
+  local cur = vim.api.nvim_get_current_win()
+  for i, w in ipairs(order) do
+    if w == cur then
+      local next_idx = (direction == 'forward')
+        and ((i % #order) + 1)
+        or  (((i - 2) % #order) + 1)
+      local target = order[next_idx]
+      if target and vim.api.nvim_win_is_valid(target) then
+        vim.api.nvim_set_current_win(target)
+      end
+      return
+    end
+  end
+  -- Fallback: focus left.
+  focus_left()
+end
+
+-- ---------------------------------------------------------------------
+-- left pane rendering
+-- ---------------------------------------------------------------------
+
 local function render_left()
   if not (state.left_buf and vim.api.nvim_buf_is_valid(state.left_buf)) then
     return
   end
-  local lines = { ' Repos (' .. #state.repos .. ')', '' }
+  local lines = {
+    string.format(' Repos (%d) — %s', #state.repos,
+                  vim.fn.fnamemodify(state.root or '', ':~')),
+    '',
+  }
   for i, entry in ipairs(state.repos) do
-    local marker = (state.selected == i) and '▶' or ' '
-    local key    = (i <= 9) and tostring(i) or '·'
-    lines[#lines + 1] = string.format('%s [%s] %s', marker, key, entry.label)
+    local marker  = (state.selected == i) and '▶' or ' '
+    local key     = (i <= 9) and tostring(i) or '·'
+    local tag     = entry.is_bare and ' (bare)' or ''
+    local fetchin = state.fetching[i] and ' ⟳' or ''
+    lines[#lines + 1] = string.format('%s [%s] %s%s%s',
+                                      marker, key, entry.label, tag, fetchin)
   end
-  lines[#lines + 1] = ''
-  lines[#lines + 1] = '  1-9 select   <CR> select   r rescan   q close'
+  -- Help text is rendered in the bottom footer strip, not here.
 
   vim.api.nvim_set_option_value('modifiable', true,  { buf = state.left_buf })
   vim.api.nvim_buf_set_lines(state.left_buf, 0, -1, false, lines)
   vim.api.nvim_set_option_value('modifiable', false, { buf = state.left_buf })
 end
 
----@param idx integer
-local function select_repo(idx)
+-- ---------------------------------------------------------------------
+-- preview cursor-tracking (registered after each draw)
+-- ---------------------------------------------------------------------
+
+local function current_commit_hash()
+  if not (state.right_win and vim.api.nvim_win_is_valid(state.right_win)) then
+    return nil
+  end
+  local ok, draw_mod = pcall(require, 'gitgraph.draw')
+  if not ok or not draw_mod.graph or #draw_mod.graph == 0 then return nil end
+  local utils_ok, utils = pcall(require, 'gitgraph.utils')
+  if not utils_ok then return nil end
+  local row = vim.api.nvim_win_get_cursor(state.right_win)[1]
+  local ok2, commit = pcall(utils.get_commit_from_row, draw_mod.graph, row)
+  if not ok2 or not commit then return nil end
+  return commit.hash
+end
+
+local function schedule_preview_update(repo)
+  if not state.preview_buf then return end
+  if state.preview_timer then
+    pcall(function() state.preview_timer:stop(); state.preview_timer:close() end)
+    state.preview_timer = nil
+  end
+  state.preview_timer = vim.defer_fn(function()
+    state.preview_timer = nil
+    preview.update(state.preview_buf, repo, current_commit_hash())
+  end, config.values.preview_debounce_ms)
+end
+
+local function setup_preview_autocmd(repo)
+  if not state.preview_buf or not state.augroup then return end
+  -- Reset any previous CursorMoved binding so it points at the active repo.
+  pcall(vim.api.nvim_clear_autocmds, {
+    group = state.augroup, event = { 'CursorMoved' },
+  })
+  vim.api.nvim_create_autocmd('CursorMoved', {
+    group = state.augroup,
+    callback = function()
+      if vim.api.nvim_get_current_win() == state.right_win then
+        schedule_preview_update(repo)
+      end
+    end,
+  })
+end
+
+-- ---------------------------------------------------------------------
+-- fetch helpers (exposed via f / F keymaps)
+-- ---------------------------------------------------------------------
+
+-- Forward declaration so bind_*_keys / fetch_* can reference each other
+-- without ordering churn.
+local select_repo
+
+local function fetch_one(idx)
+  local entry = state.repos[idx]
+  if not entry then return end
+  if state.fetching[idx] then return end -- already in flight
+  state.fetching[idx] = true
+  render_left()
+  git.fetch(entry, function(ok)
+    state.fetching[idx] = nil
+    render_left()
+    if ok and state.selected == idx then
+      -- Redraw the active repo so the new refs land in the graph.
+      select_repo(idx)
+    end
+  end)
+end
+
+local function fetch_selected()
+  if state.selected then fetch_one(state.selected) end
+end
+
+local function fetch_all()
+  if #state.repos == 0 then return end
+  -- Mark every repo as fetching so the ⟳ markers all light up.
+  for i = 1, #state.repos do state.fetching[i] = true end
+  render_left()
+  git.fetch_all(state.repos,
+    function(idx, _ok)
+      state.fetching[idx] = nil
+      render_left()
+    end,
+    function()
+      for i = 1, #state.repos do state.fetching[i] = nil end
+      render_left()
+      if state.selected then select_repo(state.selected) end
+    end)
+end
+
+-- ---------------------------------------------------------------------
+-- bind keys on the gitgraph buffer (after each draw)
+-- ---------------------------------------------------------------------
+
+local function bind_right_pane_keys()
+  if not (state.right_win and vim.api.nvim_win_is_valid(state.right_win)) then
+    return
+  end
+  local buf = vim.api.nvim_win_get_buf(state.right_win)
+  local function map(lhs, fn, desc)
+    vim.keymap.set('n', lhs, fn,
+      { buffer = buf, silent = true, nowait = true, desc = desc })
+  end
+  map('<Tab>',   function() cycle('forward')  end, 'gitsgraph: cycle pane')
+  map('<S-Tab>', function() cycle('backward') end, 'gitsgraph: cycle pane back')
+  map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
+  map('F',       fetch_all,                        'gitsgraph: fetch all repos')
+  map('q',       function() M.close() end,         'gitsgraph: close')
+end
+
+local function bind_preview_keys()
+  if not (state.preview_buf and vim.api.nvim_buf_is_valid(state.preview_buf)) then
+    return
+  end
+  local function map(lhs, fn, desc)
+    vim.keymap.set('n', lhs, fn,
+      { buffer = state.preview_buf, silent = true, nowait = true, desc = desc })
+  end
+  map('<Tab>',   function() cycle('forward')  end, 'gitsgraph: cycle pane')
+  map('<S-Tab>', function() cycle('backward') end, 'gitsgraph: cycle pane back')
+  map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
+  map('F',       fetch_all,                        'gitsgraph: fetch all repos')
+  map('q',       function() M.close() end,         'gitsgraph: close')
+end
+
+-- ---------------------------------------------------------------------
+-- repo selection / drawing
+-- ---------------------------------------------------------------------
+
+-- Assigns to the forward-declared `select_repo` above; no `local` here.
+function select_repo(idx)
   local entry = state.repos[idx]
   if not entry then return end
   state.selected = idx
 
-  configure_gitgraph_for(entry.path)
+  -- Per-repo cache hygiene; avoids stale stat output if hashes happen
+  -- to collide across repos in the cache key (they shouldn't, but).
+  preview.clear_cache()
+  if state.preview_buf then preview.clear_buffer(state.preview_buf) end
+
+  configure_gitgraph_for(entry)
 
   if not (state.right_win and vim.api.nvim_win_is_valid(state.right_win)) then
     return
   end
   vim.api.nvim_set_current_win(state.right_win)
-  require('gitgraph').draw({}, {
-    all       = config.values.all,
-    max_count = config.values.max_count,
+
+  local target = entry.sample_worktree or vim.fn.fnamemodify(entry.common_dir, ':h')
+  local prev_cwd
+  local ok = pcall(function() prev_cwd = vim.fn.chdir(target) end)
+  if not ok or not prev_cwd then
+    vim.notify('[gitsgraph] failed to chdir to ' .. target, vim.log.levels.ERROR)
+    return
+  end
+
+  local draw_ok, draw_err = pcall(function()
+    require('gitgraph').draw({}, {
+      all       = config.values.all,
+      max_count = config.values.max_count,
+    })
+  end)
+
+  if prev_cwd and prev_cwd ~= '' then
+    pcall(vim.fn.chdir, prev_cwd)
+  end
+
+  if not draw_ok then
+    vim.notify('[gitsgraph] draw failed: ' .. tostring(draw_err),
+               vim.log.levels.ERROR)
+    return
+  end
+
+  bind_right_pane_keys()
+  setup_preview_autocmd(entry)
+
+  pcall(vim.api.nvim_win_set_config, state.right_win, {
+    title = ' Graph: ' .. entry.label .. ' ',
+    title_pos = 'left',
   })
 
-  render_left()
-  if state.left_win and vim.api.nvim_win_is_valid(state.left_win) then
-    vim.api.nvim_set_current_win(state.left_win)
+  -- Prime the preview with the cursor's current commit.
+  if state.preview_buf then
+    preview.update(state.preview_buf, entry, current_commit_hash())
   end
+
+  render_left()
+  focus_left()
+end
+
+-- ---------------------------------------------------------------------
+-- float layout
+-- ---------------------------------------------------------------------
+
+local function compute_layout()
+  local cfg     = config.values
+  local cols    = vim.o.columns
+  local lines   = vim.o.lines - vim.o.cmdheight - 1
+  local outer_w = math.min(math.floor(cols * cfg.width_pct),
+                           cfg.panel_max_width or math.huge)
+  local outer_h = math.floor(lines * cfg.height_pct)
+  local row     = math.floor((lines - outer_h) / 2)
+  local col     = math.floor((cols  - outer_w) / 2)
+  local left_w  = math.min(cfg.left_width, math.floor(outer_w * 0.4))
+
+  local inner_w = outer_w - 2  -- bg float border eats 2 cols
+  local inner_h = outer_h - 2
+  -- Reserve one row at the bottom for the footer keybinding strip.
+  local pane_h  = inner_h - 1
+
+  -- Preview sizing: scale with available width, capped at preview_width
+  -- and floored at preview_min_width. Two 1-col gutters between
+  -- left | middle | preview.
+  --   available = inner - left - min_middle - 2
+  --   preview   = min(preview_width, available)
+  --   if preview < preview_min_width → drop preview, fall back to 2-pane.
+  local preview_w    = 0
+  local middle_w
+  local want_preview = (cfg.preview_width or 0) > 0
+
+  if want_preview then
+    local available = inner_w - left_w - cfg.preview_min_middle - 2
+    preview_w = math.min(cfg.preview_width, math.max(0, available))
+    if preview_w < (cfg.preview_min_width or 0) then
+      preview_w = 0
+    end
+  end
+
+  if preview_w > 0 then
+    middle_w = inner_w - left_w - preview_w - 2
+  else
+    middle_w = inner_w - left_w - 1
+  end
+
+  local layout = {
+    bg     = { row = row,     col = col,                  width = outer_w, height = outer_h },
+    left   = { row = row + 1, col = col + 1,              width = left_w,  height = pane_h },
+    middle = { row = row + 1, col = col + 1 + left_w + 1, width = middle_w, height = pane_h },
+    footer = {
+      row    = row + 1 + pane_h,
+      col    = col + 1,
+      width  = inner_w,
+      height = 1,
+    },
+  }
+  if preview_w > 0 then
+    layout.preview = {
+      row    = row + 1,
+      col    = col + 1 + left_w + 1 + middle_w + 1,
+      width  = preview_w,
+      height = pane_h,
+    }
+  end
+  return layout
+end
+
+-- ---------------------------------------------------------------------
+-- footer keybinding strip
+-- ---------------------------------------------------------------------
+
+local FOOTER_HELP = ' <Tab> cycle • <CR> diff • 1-9 repo • f fetch • F all • r rescan • q close'
+
+local function open_float(buf, opts)
+  return vim.api.nvim_open_win(buf, false, opts)
 end
 
 local function bind_left_keys()
@@ -113,10 +424,15 @@ local function bind_left_keys()
     vim.keymap.set('n', lhs, fn,
       { buffer = state.left_buf, silent = true, nowait = true, desc = desc })
   end
-  map('q',     function() M.close() end,           'gitsgraph: close')
-  map('<Esc>', function() M.close() end,           'gitsgraph: close')
-  map('r',     function() M.refresh() end,         'gitsgraph: rescan')
-  map('<CR>',  function()
+  map('q',       function() M.close() end,         'gitsgraph: close')
+  map('<Esc>',   function() M.close() end,         'gitsgraph: close')
+  map('r',       function() M.refresh() end,       'gitsgraph: rescan')
+  map('<Tab>',   function() cycle('forward')  end, 'gitsgraph: cycle pane')
+  map('<S-Tab>', function() cycle('backward') end, 'gitsgraph: cycle pane back')
+  map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
+  map('F',       fetch_all,                        'gitsgraph: fetch all repos')
+  map('<CR>',    function()
+    if not state.left_win or not vim.api.nvim_win_is_valid(state.left_win) then return end
     local row = vim.api.nvim_win_get_cursor(state.left_win)[1]
     select_repo(row - HEADER_LINES)
   end, 'gitsgraph: select repo at cursor')
@@ -126,79 +442,213 @@ local function bind_left_keys()
   end
 end
 
+local function setup_close_autocmds()
+  state.augroup = vim.api.nvim_create_augroup('GitsGraphPanel', { clear = true })
+  vim.api.nvim_create_autocmd('WinClosed', {
+    group = state.augroup,
+    callback = function(ev)
+      local closed = tonumber(ev.match)
+      if closed == state.left_win
+         or closed == state.right_win
+         or closed == state.preview_win
+         or closed == state.footer_win
+         or closed == state.bg_win
+      then
+        vim.schedule(M.close)
+      end
+    end,
+  })
+end
+
+-- ---------------------------------------------------------------------
+-- public API
+-- ---------------------------------------------------------------------
+
 function M.is_open()
-  return state.tab ~= nil and vim.api.nvim_tabpage_is_valid(state.tab)
+  return state.left_win ~= nil and vim.api.nvim_win_is_valid(state.left_win)
+end
+
+function M.set_root(path)
+  state.root = vim.fn.fnamemodify(path or vim.fn.getcwd(), ':p'):gsub('/+$', '')
+  if M.is_open() then M.refresh() end
 end
 
 function M.open()
   if M.is_open() then
-    vim.api.nvim_set_current_tabpage(state.tab)
-    if state.left_win and vim.api.nvim_win_is_valid(state.left_win) then
-      vim.api.nvim_set_current_win(state.left_win)
-    end
+    focus_left()
     return
   end
 
-  local cfg  = config.values
-  local root = cfg.root or vim.fn.getcwd()
-  local found = repos.discover(root, cfg.max_depth, cfg.skip_dirs)
+  local cfg = config.values
+  if not state.root then
+    state.root = vim.fn.fnamemodify(cfg.root or vim.fn.getcwd(), ':p'):gsub('/+$', '')
+  end
+
+  local found = repos.discover(state.root, cfg.max_depth, cfg.skip_dirs)
   if #found == 0 then
-    vim.notify('[gitsgraph] no git repositories found under ' .. root,
+    vim.notify('[gitsgraph] no git repositories found under ' .. state.root,
                vim.log.levels.WARN)
     return
   end
-  state.repos = {}
-  for _, p in ipairs(found) do
-    state.repos[#state.repos + 1] = { path = p, label = repos.label(p, root) }
+  state.repos = found
+  state.selected = nil
+
+  local layout = compute_layout()
+
+  -- Background panel.
+  state.bg_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_set_option_value('buftype',   'nofile', { buf = state.bg_buf })
+  vim.api.nvim_set_option_value('bufhidden', 'wipe',   { buf = state.bg_buf })
+  state.bg_win = open_float(state.bg_buf, {
+    relative  = 'editor',
+    row       = layout.bg.row,
+    col       = layout.bg.col,
+    width     = layout.bg.width - 2,
+    height    = layout.bg.height - 2,
+    style     = 'minimal',
+    border    = cfg.border,
+    title     = ' gitsgraph ',
+    title_pos = 'center',
+    focusable = false,
+    zindex    = 10,
+  })
+  vim.api.nvim_set_option_value('winhighlight',
+    'Normal:NormalFloat,FloatBorder:FloatBorder', { win = state.bg_win })
+
+  -- Left pane.
+  state.left_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_set_option_value('buftype',   'nofile',    { buf = state.left_buf })
+  vim.api.nvim_set_option_value('bufhidden', 'wipe',      { buf = state.left_buf })
+  vim.api.nvim_set_option_value('swapfile',  false,       { buf = state.left_buf })
+  vim.api.nvim_set_option_value('filetype',  'gitsgraph', { buf = state.left_buf })
+  pcall(vim.api.nvim_buf_set_name, state.left_buf, 'gitsgraph://repos')
+  state.left_win = open_float(state.left_buf, {
+    relative = 'editor',
+    row      = layout.left.row,
+    col      = layout.left.col,
+    width    = layout.left.width,
+    height   = layout.left.height,
+    style    = 'minimal',
+    border   = 'none',
+    zindex   = 20,
+  })
+  vim.api.nvim_set_option_value('cursorline', true,  { win = state.left_win })
+  vim.api.nvim_set_option_value('wrap',       false, { win = state.left_win })
+  vim.api.nvim_set_option_value('winhighlight',
+    'Normal:NormalFloat,CursorLine:Visual', { win = state.left_win })
+
+  -- Middle pane (graph).
+  state.right_buf_seed = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_set_option_value('buftype',   'nofile', { buf = state.right_buf_seed })
+  vim.api.nvim_set_option_value('bufhidden', 'wipe',   { buf = state.right_buf_seed })
+  state.right_win = open_float(state.right_buf_seed, {
+    relative  = 'editor',
+    row       = layout.middle.row,
+    col       = layout.middle.col,
+    width     = layout.middle.width,
+    height    = layout.middle.height,
+    style     = 'minimal',
+    border    = { '', '', '', '│', '', '', '', '│' },
+    zindex    = 20,
+    title     = ' Graph ',
+    title_pos = 'left',
+  })
+  vim.api.nvim_set_option_value('winhighlight',
+    'Normal:NormalFloat,FloatBorder:FloatBorder', { win = state.right_win })
+
+  -- Right pane (preview), if it fits.
+  if layout.preview then
+    state.preview_buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_option_value('buftype',   'nofile', { buf = state.preview_buf })
+    vim.api.nvim_set_option_value('bufhidden', 'wipe',   { buf = state.preview_buf })
+    vim.api.nvim_set_option_value('filetype',  'git',    { buf = state.preview_buf })
+    state.preview_win = open_float(state.preview_buf, {
+      relative  = 'editor',
+      row       = layout.preview.row,
+      col       = layout.preview.col,
+      width     = layout.preview.width,
+      height    = layout.preview.height,
+      style     = 'minimal',
+      border    = { '', '', '', '', '', '', '', '│' },
+      zindex    = 20,
+      title     = ' Preview ',
+      title_pos = 'left',
+    })
+    -- Wrap so long commit messages flow inside a narrow preview pane
+    -- instead of getting truncated. The stat list is fine wrapped too —
+    -- file paths just spill onto the next line.
+    vim.api.nvim_set_option_value('wrap', true, { win = state.preview_win })
+    vim.api.nvim_set_option_value('linebreak', true, { win = state.preview_win })
+    vim.api.nvim_set_option_value('winhighlight',
+      'Normal:NormalFloat,FloatBorder:FloatBorder', { win = state.preview_win })
+    bind_preview_keys()
   end
 
-  vim.cmd('tabnew')
-  state.tab = vim.api.nvim_get_current_tabpage()
-
-  state.left_buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_set_option_value('buftype',   'nofile',     { buf = state.left_buf })
-  vim.api.nvim_set_option_value('bufhidden', 'wipe',       { buf = state.left_buf })
-  vim.api.nvim_set_option_value('swapfile',  false,        { buf = state.left_buf })
-  vim.api.nvim_set_option_value('filetype',  'gitsgraph',  { buf = state.left_buf })
-  vim.api.nvim_buf_set_name(state.left_buf, 'gitsgraph://repos')
-
-  vim.api.nvim_win_set_buf(0, state.left_buf)
-  state.left_win = vim.api.nvim_get_current_win()
-  vim.api.nvim_set_option_value('number',          false, { win = state.left_win })
-  vim.api.nvim_set_option_value('relativenumber',  false, { win = state.left_win })
-  vim.api.nvim_set_option_value('wrap',            false, { win = state.left_win })
-  vim.api.nvim_set_option_value('signcolumn',      'no',  { win = state.left_win })
-  vim.api.nvim_set_option_value('cursorline',      true,  { win = state.left_win })
-
-  vim.cmd('rightbelow vnew')
-  state.right_win = vim.api.nvim_get_current_win()
-
-  vim.api.nvim_win_set_width(state.left_win, cfg.left_width)
-  vim.api.nvim_set_option_value('winfixwidth', true, { win = state.left_win })
+  -- Footer strip: 1-row floating window at the bottom of the panel
+  -- showing the keybindings.
+  state.footer_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_set_option_value('buftype',   'nofile', { buf = state.footer_buf })
+  vim.api.nvim_set_option_value('bufhidden', 'wipe',   { buf = state.footer_buf })
+  vim.api.nvim_buf_set_lines(state.footer_buf, 0, -1, false, { FOOTER_HELP })
+  vim.api.nvim_set_option_value('modifiable', false, { buf = state.footer_buf })
+  state.footer_win = open_float(state.footer_buf, {
+    relative  = 'editor',
+    row       = layout.footer.row,
+    col       = layout.footer.col,
+    width     = layout.footer.width,
+    height    = layout.footer.height,
+    style     = 'minimal',
+    border    = 'none',
+    focusable = false,
+    zindex    = 25,
+  })
+  vim.api.nvim_set_option_value('wrap', false, { win = state.footer_win })
+  vim.api.nvim_set_option_value('winhighlight',
+    'Normal:NonText', { win = state.footer_win })
 
   vim.api.nvim_set_current_win(state.left_win)
   bind_left_keys()
+  setup_close_autocmds()
   render_left()
 
-  -- Auto-select first repo so the right pane is populated immediately.
   select_repo(1)
-  -- Place cursor on first repo entry.
   if state.left_win and vim.api.nvim_win_is_valid(state.left_win) then
     pcall(vim.api.nvim_win_set_cursor, state.left_win, { HEADER_LINES + 1, 0 })
   end
 end
 
 function M.close()
-  if state.tab and vim.api.nvim_tabpage_is_valid(state.tab) then
-    -- Closing the tab disposes both windows in one shot.
-    pcall(vim.cmd, 'tabclose ' .. vim.api.nvim_tabpage_get_number(state.tab))
+  if state.preview_timer then
+    pcall(function() state.preview_timer:stop(); state.preview_timer:close() end)
+    state.preview_timer = nil
   end
-  state.tab       = nil
-  state.left_buf  = nil
-  state.left_win  = nil
-  state.right_win = nil
-  state.selected  = nil
-  state.repos     = {}
+  if state.augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, state.augroup)
+    state.augroup = nil
+  end
+  for _, w in ipairs({
+    state.left_win, state.right_win, state.preview_win,
+    state.footer_win, state.bg_win,
+  }) do
+    if w and vim.api.nvim_win_is_valid(w) then
+      pcall(vim.api.nvim_win_close, w, true)
+    end
+  end
+  preview.clear_cache()
+  state.left_buf       = nil
+  state.left_win       = nil
+  state.right_win      = nil
+  state.right_buf_seed = nil
+  state.preview_buf    = nil
+  state.preview_win    = nil
+  state.footer_buf     = nil
+  state.footer_win     = nil
+  state.bg_buf         = nil
+  state.bg_win         = nil
+  state.selected       = nil
+  state.repos          = {}
+  state.fetching       = {}
+  -- state.root preserved across close (snap-to-first-mount).
 end
 
 function M.refresh()
