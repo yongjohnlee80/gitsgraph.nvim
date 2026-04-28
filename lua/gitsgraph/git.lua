@@ -9,9 +9,45 @@ local M = {}
 
 local FETCH_TIMEOUT_MS = 30 * 1000
 
+-- Bare repos created with `git clone --bare <url>` ship with a mirror
+-- refspec (`+refs/heads/*:refs/heads/*`); when that gets unset to break
+-- the mirror behavior without being replaced, the remote stays silently
+-- fetch-deaf — `git fetch --all` reports success but writes no
+-- `refs/remotes/<name>/*`. We back-fill the conventional refspec for
+-- any remote missing one. Never overwrites an existing refspec, so
+-- partial-mirror or custom layouts are left alone.
+---@param git_dir string
+local function ensure_refspecs(git_dir)
+  local remotes = vim.system(
+    { 'git', '--git-dir=' .. git_dir, 'remote' },
+    { text = true }
+  ):wait()
+  if remotes.code ~= 0 then return end
+  for name in (remotes.stdout or ''):gmatch('[^\r\n]+') do
+    local existing = vim.system(
+      { 'git', '--git-dir=' .. git_dir, 'config', '--get',
+        'remote.' .. name .. '.fetch' },
+      { text = true }
+    ):wait()
+    if existing.code ~= 0 or vim.trim(existing.stdout or '') == '' then
+      vim.system(
+        { 'git', '--git-dir=' .. git_dir, 'config',
+          'remote.' .. name .. '.fetch',
+          '+refs/heads/*:refs/remotes/' .. name .. '/*' },
+        { text = true }
+      ):wait()
+      vim.notify(
+        string.format('[gitsgraph] set missing fetch refspec for %s', name),
+        vim.log.levels.INFO
+      )
+    end
+  end
+end
+
 ---@param repo {common_dir: string, label: string}
 ---@param on_done fun(ok: boolean, stderr: string?)?
 function M.fetch(repo, on_done)
+  ensure_refspecs(repo.common_dir)
   vim.notify('[gitsgraph] fetching ' .. repo.label .. '…', vim.log.levels.INFO)
   vim.system(
     { 'git', '--git-dir=' .. repo.common_dir, 'fetch', '--all', '--prune' },
