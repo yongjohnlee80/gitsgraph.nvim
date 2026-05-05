@@ -192,6 +192,60 @@ function M.pull_apply(wt, mode, on_done)
   end))
 end
 
+-- Cheap dirty-check for a worktree. Includes untracked files (no
+-- `--untracked-files=no` here) — `git worktree remove` itself refuses
+-- when untracked content is present, so the prompt should match.
+---@param wt { path: string }
+---@return { dirty: boolean, dirty_count: integer }
+function M.worktree_dirty(wt)
+  local res = vim.system(
+    { 'git', '-C', wt.path, 'status', '--porcelain' },
+    { text = true }
+  ):wait()
+  if res.code ~= 0 then return { dirty = false, dirty_count = 0 } end
+  local count = 0
+  for _ in (res.stdout or ''):gmatch('[^\r\n]+') do count = count + 1 end
+  return { dirty = count > 0, dirty_count = count }
+end
+
+-- Remove a linked worktree and (if attached to a local branch) delete
+-- the branch. Local-only — never touches the remote. The branch delete
+-- uses `-D` (force) because the user has just consented to destruction
+-- of the worktree's work; refusing on "not merged" here would be
+-- inconsistent with that consent. on_done receives (ok, err, branch_err)
+-- where branch_err is non-nil if the worktree removed cleanly but the
+-- branch delete failed (still treated as overall ok=true).
+---@param repo { common_dir: string }
+---@param wt   { path: string, branch: string?, detached: boolean? }
+---@param force boolean
+---@param on_done fun(ok: boolean, err: string?, branch_err: string?)
+function M.destroy_worktree(repo, wt, force, on_done)
+  local args = { 'git', '--git-dir=' .. repo.common_dir, 'worktree', 'remove' }
+  if force then args[#args + 1] = '--force' end
+  args[#args + 1] = wt.path
+  vim.system(args, { text = true }, vim.schedule_wrap(function(rm)
+    if rm.code ~= 0 then
+      on_done(false, vim.trim(rm.stderr or ''))
+      return
+    end
+    if not wt.branch then
+      on_done(true)
+      return
+    end
+    vim.system(
+      { 'git', '--git-dir=' .. repo.common_dir, 'branch', '-D', wt.branch },
+      { text = true },
+      vim.schedule_wrap(function(br)
+        if br.code ~= 0 then
+          on_done(true, nil, vim.trim(br.stderr or ''))
+        else
+          on_done(true)
+        end
+      end)
+    )
+  end))
+end
+
 ---@param repos {common_dir: string, label: string}[]
 ---@param on_progress fun(idx: integer, ok: boolean)?
 ---@param on_done fun()?

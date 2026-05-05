@@ -378,6 +378,79 @@ local function pull_repo_at(repo_idx)
   end)
 end
 
+-- ---------------------------------------------------------------------
+-- destroy worktree (D) — local-only: removes the linked worktree and
+-- deletes the local branch. Never touches the remote (user can do that
+-- from the GitHub UI if they want). On uncommitted changes we prompt
+-- before passing `--force`.
+-- ---------------------------------------------------------------------
+
+local function destroy_worktree_at(repo_idx, wt)
+  local repo = state.repos[repo_idx]
+  if not repo then return end
+  local label = wt.branch or (wt.detached and '(detached)' or wt.path)
+
+  local function apply(force)
+    git.destroy_worktree(repo, wt, force, function(ok, err, branch_err)
+      if not ok then
+        vim.notify('[gitsgraph] destroy failed for ' .. label .. ': ' ..
+                   (err or ''), vim.log.levels.ERROR)
+        return
+      end
+      if branch_err then
+        vim.notify('[gitsgraph] worktree removed; branch delete failed: ' ..
+                   branch_err, vim.log.levels.WARN)
+      else
+        local what = wt.branch and (wt.path .. ' + branch ' .. wt.branch)
+                                or  wt.path
+        vim.notify('[gitsgraph] destroyed ' .. what, vim.log.levels.INFO)
+      end
+      -- If the destroyed path was the sample_worktree, rebind it so a
+      -- subsequent select_repo() doesn't chdir into a dead path.
+      if repo.sample_worktree == wt.path then
+        local live = git.list_worktrees(repo.common_dir)
+        repo.sample_worktree = live[1] and live[1].path or nil
+      end
+      render_left()
+    end)
+  end
+
+  local d = git.worktree_dirty(wt)
+  if d.dirty then
+    local prompt = string.format(
+      '%s has %d uncommitted change(s) — force destroy worktree + branch?',
+      label, d.dirty_count)
+    vim.ui.select({ 'Force destroy', 'Cancel' }, { prompt = prompt },
+      function(choice)
+        if choice == 'Force destroy' then apply(true) end
+      end)
+    return
+  end
+
+  local prompt = wt.branch
+    and ('Destroy worktree ' .. wt.path .. ' and local branch ' .. wt.branch .. '?')
+    or  ('Destroy worktree ' .. wt.path .. '?')
+  vim.ui.select({ 'Destroy', 'Cancel' }, { prompt = prompt }, function(choice)
+    if choice == 'Destroy' then apply(false) end
+  end)
+end
+
+local function destroy_at_cursor()
+  if not state.left_win or vim.api.nvim_get_current_win() ~= state.left_win then
+    vim.notify('[gitsgraph] move to a worktree row in the repo pane to destroy',
+               vim.log.levels.WARN)
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(state.left_win)[1]
+  local hit = state.line_map[row]
+  if not hit or hit.kind ~= 'worktree' then
+    vim.notify('[gitsgraph] D destroys a worktree — select a worktree row',
+               vim.log.levels.WARN)
+    return
+  end
+  destroy_worktree_at(hit.repo_idx, hit.worktree)
+end
+
 -- Dispatch `p` based on cursor row (left pane) or fall back to the
 -- selected repo's worktrees (right / preview panes, no row context).
 local function pull_at_cursor()
@@ -576,7 +649,7 @@ end
 -- footer keybinding strip
 -- ---------------------------------------------------------------------
 
-local FOOTER_HELP = ' <Tab> cycle • <CR> diff • 1-9 repo • f fetch • F fetch all • p pull • r rescan • q close'
+local FOOTER_HELP = ' <Tab> cycle • <CR> diff • 1-9 repo • f fetch • F fetch all • p pull • D destroy wt • r rescan • q close'
 
 local function open_float(buf, opts)
   return vim.api.nvim_open_win(buf, false, opts)
@@ -595,6 +668,7 @@ local function bind_left_keys()
   map('f',       fetch_selected,                   'gitsgraph: fetch selected repo')
   map('F',       fetch_all,                        'gitsgraph: fetch all repos')
   map('p',       pull_at_cursor,                   'gitsgraph: pull worktree(s)')
+  map('D',       destroy_at_cursor,                'gitsgraph: destroy worktree + local branch')
   map('<CR>',    function()
     if not state.left_win or not vim.api.nvim_win_is_valid(state.left_win) then return end
     local row = vim.api.nvim_win_get_cursor(state.left_win)[1]

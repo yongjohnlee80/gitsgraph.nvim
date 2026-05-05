@@ -130,12 +130,20 @@ does **not** reimplement the graph renderer. What it adds:
 | `<CR>`      | Select repo at cursor               |
 | `f`         | Fetch the selected repo + redraw    |
 | `F`         | Fetch all repos (sequential) + redraw |
+| `p`         | Pull worktree(s) — repo row pulls all, worktree row pulls one |
+| `D`         | Destroy worktree + local branch (worktree row only) |
 | `r`         | Rescan within the saved root        |
 | `<Esc>`     | Close                               |
 
 While a fetch is in flight the repo line shows a `⟳` marker. If you
 hit `f`/`F` from the graph or preview pane it acts on the currently
 selected repo — same as if you'd pressed it from the picker.
+
+`D` is local-only: it runs `git worktree remove` and `git branch -D` on
+the worktree under the cursor. The remote branch is left untouched —
+delete it from the GitHub UI (or `git push origin --delete <branch>`)
+if you want it gone there too. If the worktree has uncommitted changes
+you get a confirmation prompt before `--force` is applied.
 
 ### Middle pane (graph)
 
