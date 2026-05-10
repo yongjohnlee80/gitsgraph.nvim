@@ -1,5 +1,50 @@
 # gitsgraph.nvim
 
+> ## ⚠ Archived — moved into [worktree.nvim](https://github.com/yongjohnlee80/worktree.nvim)
+>
+> **This repository is no longer maintained.** Every feature from
+> `gitsgraph.nvim` has been folded into [`worktree.nvim`](https://github.com/yongjohnlee80/worktree.nvim)'s
+> upcoming `v0.2.0` release as the `worktree.graph` view. The two
+> plugins always solved overlapping problems on the same data shape
+> (multi-repo + worktree-aware); consolidating under `worktree.nvim`
+> removes duplicate `git worktree list` parsing, duplicate workspace-
+> root state, and duplicate UI shell code.
+>
+> ### Migration
+>
+> 1. Install [`worktree.nvim`](https://github.com/yongjohnlee80/worktree.nvim)
+>    (and its foundation [`auto-core.nvim`](https://github.com/yongjohnlee80/auto-core.nvim)).
+> 2. Remove your `gitsgraph.nvim` plugin spec.
+> 3. Use `:WorktreeGraph` (or the `<leader>gt` keybinding, preserved
+>    from gitsgraph for muscle-memory carry-over) to open the new view.
+>
+> ### Feature parity (`worktree.graph`)
+>
+> - Multi-repo discovery + numbered repo picker (1-9 keymaps preserved)
+> - `isakbm/gitgraph.nvim`-rendered commit graph in the middle pane
+> - `git show --stat` preview in the right pane (cursor-driven, debounced)
+> - `<CR>` opens the full unified diff in a top-zindex float
+> - `f` / `F` fetch one repo / fetch all (sequential)
+> - `p` pull (context-aware: cursor on repo row → pull all worktrees;
+>   cursor on worktree row → pull that worktree). Verbatim
+>   `vim.ui.select` prompt UX from gitsgraph for diverged / dirty
+>   cases ("Force pull" / "Cancel")
+> - `D` destroy worktree + local branch with the same prompt UX as
+>   gitsgraph ("Force destroy" / "Destroy" / "Cancel" depending on
+>   dirty state)
+> - `r` rescan, `q` close, `<Tab>` / `<S-Tab>` pane cycle
+>
+> The architectural lift sent the foundational queries (`fan_out`,
+> `show_stat`, `show_diff`) to `auto-core.git.graph` and the mutating
+> ops (`fetch`, `pull`, `worktree.destroy`) to `auto-core.git.{fetch,
+> pull,worktree}`, so any future consumer can reuse the same surface
+> without re-implementing them. See ADR 0007
+> (`worktree-absorbs-gitsgraph-via-auto-core`) for the full rationale.
+>
+> ---
+>
+> *Original README below for historical reference.*
+
 > One floating panel. Every repo under your root. Three panes: pick,
 > graph, preview. `<CR>` for the full diff. `q` to close. No tabs were
 > harmed in the making of this plugin.
